@@ -21,7 +21,7 @@ concurrency:
 jobs:
   track:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 40
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -46,6 +46,8 @@ jobs:
           USER_AGENT = "OnettGroupTracker/1.0 (GitHub Actions)"
           EASTERN = ZoneInfo("America/New_York")  # handles EST/EDT
           SAMPLES, INTERVAL = 4, 60
+          QUIET_CHECKS = 5   # checks with no new high = wave stopped (about 5 min)
+          MAX_CHECKS = 30    # never watch longer than about 30 min
 
           WEBHOOK = os.environ.get("DISCORD_WEBHOOK", "").strip()
           if not WEBHOOK:
@@ -126,12 +128,14 @@ jobs:
           heads_up_sent = False
           history, entry, baseline = None, None, None
 
-          for i in range(SAMPLES):
+          quiet, stopped, i = 0, False, 0
+
+          while i < SAMPLES or (entry is not None and not stopped and i < MAX_CHECKS):
               started = time.monotonic()
               count = get_count()
               if count is not None:
                   now = datetime.now(timezone.utc).astimezone(EASTERN)
-                  print(f"[{now:%H:%M:%S} ET] check {i + 1}/{SAMPLES}: {count} members")
+                  print(f"[{now:%H:%M:%S} ET] check {i + 1}: {count} members")
                   low = min(readings) if readings else count
                   readings.append(count)
                   jump = count - low
@@ -154,8 +158,16 @@ jobs:
                   elif entry is not None and count - baseline > entry["jump"]:
                       # Wave still growing: update the log without pinging again.
                       entry.update(jump=count - baseline, total=count)
+                      quiet = 0
                       if history is not None:
                           save_history(history)
+                  elif entry is not None:
+                      quiet += 1
+                      if quiet >= QUIET_CHECKS and not stopped:
+                          stopped = True
+                          send(f"🛑 Wave stopped: no new growth for about 5 minutes. "
+                               f"Total +{entry['jump']} (peak {entry['total']}) "
+                               f"as of {now:%I:%M %p} ET.")
                   elif entry is None and jump == 1 and not heads_up_sent:
                       # Tier 1: 10:00 PM to 4:59 AM Eastern only.
                       if now.hour >= 22 or now.hour < 5:
@@ -163,8 +175,14 @@ jobs:
                                f"{now:%I:%M %p} ET. Onett may be online.\n{JOIN_URL}")
                           heads_up_sent = True
 
-              if i < SAMPLES - 1:
+              i += 1
+              more = i < SAMPLES or (entry is not None and not stopped and i < MAX_CHECKS)
+              if more:
                   time.sleep(max(0, INTERVAL - (time.monotonic() - started)))
+
+          if entry is not None and not stopped:
+              send(f"⏳ Stopped watching after about {MAX_CHECKS} minutes. "
+                   f"Total +{entry['jump']}; I can't confirm the wave has ended.")
 
           if not readings:
               raise SystemExit("All Roblox checks failed.")
