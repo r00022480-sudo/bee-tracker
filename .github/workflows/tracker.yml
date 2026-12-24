@@ -26,6 +26,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v6
 
+      - name: Restore last count
+        uses: actions/cache/restore@v6
+        with:
+          path: last_count.json
+          key: last-count-${{ github.run_id }}
+          restore-keys: last-count-
+
       - name: Monitor member count
         shell: python
         env:
@@ -124,16 +131,29 @@ jobs:
               send(f"@everyone ✅ Test alert. Current members: {count}\n{JOIN_URL}", ping=True)
               raise SystemExit(1 if failed_sends or count is None else 0)
 
-          readings = []
+          # Start from the previous run's last count so gaps aren't missed.
+          readings, since = [], ""
+          try:
+              with open("last_count.json") as f:
+                  prev = json.load(f)
+              age = (datetime.now(timezone.utc) - datetime.fromisoformat(prev["time"])).total_seconds()
+              if age <= 86400:
+                  readings = [int(prev["count"])]
+                  since = f" (compared with {max(1, round(age / 60))} min ago)"
+                  print(f"Previous count: {readings[0]}{since}")
+          except (OSError, ValueError, KeyError):
+              print("No previous count yet.")
           heads_up_sent = False
           history, entry, baseline = None, None, None
 
           quiet, stopped, i = 0, False, 0
+          any_success, count = False, None
 
           while i < SAMPLES or (entry is not None and not stopped and i < MAX_CHECKS):
               started = time.monotonic()
               count = get_count()
               if count is not None:
+                  any_success = True
                   now = datetime.now(timezone.utc).astimezone(EASTERN)
                   print(f"[{now:%H:%M:%S} ET] check {i + 1}: {count} members")
                   low = min(readings) if readings else count
@@ -152,7 +172,7 @@ jobs:
                           save_history(history)
                           extra = stats(history)
                       send(f"@everyone 🚨 **ACCEPTANCE WAVE: +{jump} members** "
-                           f"({low} → {count}) at {now:%I:%M %p} ET\n"
+                           f"({low} → {count}) at {now:%I:%M %p} ET{since if i == 0 else ''}\n"
                            f"Cancel and resend your join request NOW:\n{JOIN_URL}{extra}",
                            ping=True)
                   elif entry is not None and count - baseline > entry["jump"]:
@@ -172,7 +192,7 @@ jobs:
                       # Tier 1: 10:00 PM to 4:59 AM Eastern only.
                       if now.hour >= 22 or now.hour < 5:
                           send(f"👀 Early activity: +1 member ({low} → {count}) at "
-                               f"{now:%I:%M %p} ET. Onett may be online.\n{JOIN_URL}")
+                               f"{now:%I:%M %p} ET{since if i == 0 else ''}. Onett may be online.\n{JOIN_URL}")
                           heads_up_sent = True
 
               i += 1
@@ -184,10 +204,20 @@ jobs:
               send(f"⏳ Stopped watching after about {MAX_CHECKS} minutes. "
                    f"Total +{entry['jump']}; I can't confirm the wave has ended.")
 
-          if not readings:
+          if count is not None:
+              with open("last_count.json", "w") as f:
+                  json.dump({"count": count, "time": datetime.now(timezone.utc).isoformat()}, f)
+          if not any_success:
               raise SystemExit("All Roblox checks failed.")
           if failed_sends:
               raise SystemExit("A Discord alert could not be delivered.")
+
+      - name: Save last count
+        if: always() && hashFiles('last_count.json') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: last_count.json
+          key: last-count-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Commit wave history
         if: always()
